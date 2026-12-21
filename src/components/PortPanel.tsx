@@ -4,6 +4,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { confirm } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import { toast } from '../utils/toast';
+import { commandOutputKey } from '../utils/terminal';
+import { useStore } from '../store';
 
 type PortProtocol = 'all' | 'tcp' | 'udp';
 
@@ -21,6 +23,11 @@ interface PortRow {
 interface PortPanelProps {
   open: boolean;
   onClose: () => void;
+}
+
+interface PortOwner {
+  projectName: string;
+  commandLabel: string;
 }
 
 const COMMON_PORTS = [
@@ -57,12 +64,39 @@ async function inspectPorts(ports: number[], protocol: PortProtocol): Promise<Po
 
 export const PortPanel: React.FC<PortPanelProps> = ({ open, onClose }) => {
   const { t } = useTranslation();
+  const projects = useStore((state) => state.projects);
+  const commandRuntimeByKey = useStore((state) => state.commandRuntimeByKey);
   const [portInput, setPortInput] = React.useState('');
   const [protocol, setProtocol] = React.useState<PortProtocol>('all');
   const [rows, setRows] = React.useState<PortRow[]>([]);
   const [isScanning, setIsScanning] = React.useState(false);
   const [lastScannedAt, setLastScannedAt] = React.useState<number | null>(null);
   const [stoppingKey, setStoppingKey] = React.useState<string | null>(null);
+  const [allowUnknownRelease, setAllowUnknownRelease] = React.useState(false);
+
+  const ownersByPort = React.useMemo(() => {
+    const owners = new Map<number, PortOwner[]>();
+    for (const project of projects) {
+      for (const command of project.commands) {
+        const runtime = commandRuntimeByKey[commandOutputKey(project.id, command.id)];
+        for (const detectedUrl of runtime?.detectedUrls ?? []) {
+          try {
+            const url = new URL(detectedUrl);
+            const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+            if (!Number.isInteger(port)) continue;
+            const current = owners.get(port) ?? [];
+            if (!current.some((owner) => owner.projectName === project.name && owner.commandLabel === command.label)) {
+              current.push({ projectName: project.name, commandLabel: command.label });
+              owners.set(port, current);
+            }
+          } catch {
+            // Ignore malformed URLs emitted by a process.
+          }
+        }
+      }
+    }
+    return owners;
+  }, [commandRuntimeByKey, projects]);
 
   const scan = React.useCallback(async (ports = parsePortInput(portInput), nextProtocol = protocol) => {
     setIsScanning(true);
@@ -162,6 +196,10 @@ export const PortPanel: React.FC<PortPanelProps> = ({ open, onClose }) => {
           <button type="button" onClick={() => { setPortInput(COMMON_PORTS.join(',')); void scan(COMMON_PORTS); }} disabled={isScanning} className="h-8 rounded-md border border-slate-200 px-2.5 text-xs text-slate-600 hover:border-blue-300 hover:text-blue-600 disabled:opacity-60 dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/50 dark:hover:text-blue-400">
             {t('常用端口')}
           </button>
+          <label className="flex h-8 items-center gap-1.5 rounded-md border border-amber-200/80 bg-amber-50/70 px-2 text-[11px] text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200">
+            <input type="checkbox" checked={allowUnknownRelease} onChange={(event) => setAllowUnknownRelease(event.target.checked)} />
+            {t('允许释放未关联进程')}
+          </label>
         </div>
 
         <div className="flex items-center justify-between px-4 py-2 text-[11px] text-slate-400">
@@ -176,16 +214,30 @@ export const PortPanel: React.FC<PortPanelProps> = ({ open, onClose }) => {
             <div className="overflow-hidden rounded-xl border border-slate-200/90 dark:border-slate-700/80">
               {rows.map((row) => {
                 const key = `${row.protocol}:${row.port}`;
+                const owners = ownersByPort.get(row.port) ?? [];
+                const isAssociated = owners.length > 0;
                 return (
                   <div key={key} className="flex items-center gap-3 border-b border-slate-100 px-3 py-2.5 last:border-b-0 dark:border-slate-800">
-                    <div className="w-20 shrink-0 font-mono text-sm font-semibold text-slate-700 dark:text-slate-200">{row.port}</div>
+                    <div className="w-20 shrink-0">
+                      <div className="font-mono text-sm font-semibold text-slate-700 dark:text-slate-200">{row.port}</div>
+                      <div className="mt-0.5 text-[10px] uppercase text-slate-400">{row.protocol}</div>
+                    </div>
                     <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className={`mb-1 flex items-center gap-1 text-[11px] font-medium ${isAssociated ? 'text-emerald-600 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-300'}`}>
+                        <span>{isAssociated ? t('FlashRun 项目服务') : t('未关联项目')}</span>
+                        {!isAssociated && <span className="font-normal text-amber-500/80">· {t('建议先不要释放此进程')}</span>}
+                      </div>
+                      {owners.map((owner) => <div key={`${owner.projectName}:${owner.commandLabel}`} className="truncate text-[11px] text-slate-500 dark:text-slate-400">{owner.projectName} / {owner.commandLabel}</div>)}
                       {row.processes.map((process) => <div key={process.pid} className="truncate text-xs text-slate-600 dark:text-slate-300">{process.name} <span className="font-mono text-[10px] text-slate-400">PID {process.pid}</span></div>)}
                     </div>
-                    <button type="button" onClick={() => void stopPort(row)} disabled={stoppingKey === key} className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-rose-200 px-2 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:cursor-wait disabled:opacity-60 dark:border-rose-500/30 dark:text-rose-400 dark:hover:bg-rose-500/10" title={t('释放端口')}>
-                      {stoppingKey === key ? <LoaderCircle size={12} className="animate-spin" /> : <CircleStop size={12} />}
-                      {t('释放')}
-                    </button>
+                    {isAssociated || allowUnknownRelease ? (
+                      <button type="button" onClick={() => void stopPort(row)} disabled={stoppingKey === key} className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-rose-200 px-2 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:cursor-wait disabled:opacity-60 dark:border-rose-500/30 dark:text-rose-400 dark:hover:bg-rose-500/10" title={t('释放端口')}>
+                        {stoppingKey === key ? <LoaderCircle size={12} className="animate-spin" /> : <CircleStop size={12} />}
+                        {t('释放')}
+                      </button>
+                    ) : (
+                      <span className="shrink-0 rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-400 dark:border-slate-700 dark:text-slate-500">{t('仅查看')}</span>
+                    )}
                   </div>
                 );
               })}
