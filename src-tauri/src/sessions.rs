@@ -723,6 +723,13 @@ fn open_session_with_shell(
 struct Registry {
     closing: bool,
     sessions: HashMap<u32, Arc<Session>>,
+    command_sessions: HashMap<u32, ManagedCommandSession>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ManagedCommandSession {
+    pub project_id: String,
+    pub command_id: String,
 }
 
 #[derive(Clone, Default)]
@@ -754,6 +761,20 @@ impl ProcessManager {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let session = Arc::new(session);
         registry.sessions.insert(id, session.clone());
+        if let Output::Command {
+            project_id,
+            command_id,
+            ..
+        } = &output
+        {
+            registry.command_sessions.insert(
+                id,
+                ManagedCommandSession {
+                    project_id: project_id.clone(),
+                    command_id: command_id.clone(),
+                },
+            );
+        }
         drop(registry);
         emit_status(&app, &output, id, "started", None);
         let output_reader = output.clone();
@@ -785,7 +806,9 @@ impl ProcessManager {
         let manager = self.clone();
         thread::spawn(move || {
             let code = session.wait_exit();
-            manager.registry.lock().unwrap().sessions.remove(&id);
+            let mut registry = manager.registry.lock().unwrap();
+            registry.sessions.remove(&id);
+            registry.command_sessions.remove(&id);
             emit_status(&app, &output, id, "exited", code);
         });
         Ok(id)
@@ -829,6 +852,51 @@ impl ProcessManager {
             return Ok(());
         };
         session.stop_and_wait()
+    }
+
+    pub fn stop_all(&self) -> Result<(), String> {
+        let ids = self
+            .registry
+            .lock()
+            .map_err(|e| e.to_string())?
+            .sessions
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for id in ids {
+            if let Err(error) = self.stop(id) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub fn command_sessions(&self) -> Vec<(u32, ManagedCommandSession)> {
+        self.registry
+            .lock()
+            .map(|registry| {
+                registry
+                    .command_sessions
+                    .iter()
+                    .map(|(id, session)| (*id, session.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn command_session_id(&self, project_id: &str, command_id: &str) -> Option<u32> {
+        self.registry
+            .lock()
+            .ok()?
+            .command_sessions
+            .iter()
+            .find_map(|(id, session)| {
+                (session.project_id == project_id && session.command_id == command_id)
+                    .then_some(*id)
+            })
     }
 
     pub fn shutdown(&self) {

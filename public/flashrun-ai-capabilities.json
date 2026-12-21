@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "name": "flashrun",
+  "version": "1.3.2",
+  "transport": "tauri.invoke",
+  "discovery": {
+    "command": "ai_get_capabilities",
+    "workspace_command": "ai_list_workspace"
+  },
+  "tools": {
+    "ai_list_workspace": {
+      "description": "列出项目、命令与启动组",
+      "arguments": {},
+      "returns": { "type": "object", "required": ["projects", "launchGroups"] }
+    },
+    "ai_discover": {
+      "description": "Return the workspace graph and all listening ports in one call",
+      "arguments": {},
+      "returns": { "type": "object", "required": ["projects", "launchGroups", "listeningPorts"], "properties": { "portScanError": { "type": ["string", "null"] } } }
+    },
+    "ai_start_command": {
+      "description": "按稳定的 projectId 和 commandId 启动已配置命令",
+      "arguments": {
+        "type": "object",
+        "required": ["projectId", "commandId"],
+        "properties": { "projectId": { "type": "string" }, "commandId": { "type": "string" } }
+      },
+      "returns": { "type": "integer", "description": "FlashRun 会话 PID" }
+    },
+    "ai_stop_command": {
+      "description": "停止 FlashRun 会话",
+      "arguments": {
+        "type": "object",
+        "required": ["pid"],
+        "properties": { "pid": { "type": "integer" } }
+      },
+      "returns": { "type": "null" }
+    },
+    "ai_stop_all_commands": {
+      "description": "Stop all command sessions currently managed by FlashRun",
+      "arguments": {},
+      "returns": { "type": "null" }
+    },
+    "ai_stop_all_commands": {
+      "description": "停止 FlashRun 当前管理的全部命令会话",
+      "arguments": {},
+      "returns": { "type": "null" }
+    },
+    "ai_restart_command": {
+      "description": "停止已有会话后按 projectId 和 commandId 重启",
+      "arguments": {
+        "type": "object",
+        "required": ["projectId", "commandId"],
+        "properties": {
+          "projectId": { "type": "string" },
+          "commandId": { "type": "string" },
+          "currentPid": { "type": ["integer", "null"] }
+        }
+      },
+      "returns": { "type": "integer", "description": "新的 FlashRun 会话 PID" }
+    },
+    "list_listening_ports": {
+      "description": "List all listening ports and owning processes",
+      "arguments": {},
+      "returns": {
+        "type": "array",
+        "items": { "type": "object", "required": ["port", "protocol", "processes"] }
+      }
+    },
+    "inspect_port": {
+      "description": "探测本机监听端口",
+      "arguments": {
+        "type": "object",
+        "required": ["port"],
+        "properties": {
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "protocol": { "type": "string", "enum": ["tcp", "udp"], "default": "tcp" }
+        }
+      },
+      "returns": {
+        "type": "array",
+        "items": { "type": "object", "required": ["pid", "name"] }
+      }
+    }
+  },
+  "safety": {
+    "arbitraryShellExecution": false,
+    "commandsSelectedById": true,
+    "discoveryRedactsEnvironmentValues": true,
+    "portTermination": "use inspect_port and explicit user confirmation before terminate_port"
+  }
+}

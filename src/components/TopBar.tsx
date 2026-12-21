@@ -6,12 +6,14 @@ import {
 } from '../store';
 import {
   Check,
+  Bot,
   CircleStop,
   Folder,
   FolderOpen,
   LoaderCircle,
   Pencil,
   SquareTerminal,
+  Server,
   X,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -26,6 +28,8 @@ import { toast } from '../utils/toast';
 interface TopBarProps {
   isTerminalOpen: boolean;
   onTerminalToggle: () => void;
+  onOpenPortPanel?: () => void;
+  onOpenAiControl?: () => void;
 }
 
 interface PortTerminationResult {
@@ -38,6 +42,8 @@ const GLOBAL_EDITOR_SENTINEL = '__global__';
 export const TopBar: React.FC<TopBarProps> = ({
   isTerminalOpen,
   onTerminalToggle,
+  onOpenPortPanel,
+  onOpenAiControl,
 }) => {
   const projects = useStore((state) => state.projects);
   const activeProjectId = useStore((state) => state.activeProjectId);
@@ -322,6 +328,29 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           )}
         </form>
+
+        {onOpenPortPanel && (
+          <button
+            type="button"
+            onClick={onOpenPortPanel}
+            title={t('打开端口面板')}
+            className="flex h-8 items-center gap-1.5 rounded-md border border-slate-200/80 bg-white/80 px-2 text-slate-500 transition-colors hover:border-blue-400 hover:text-blue-500 dark:border-slate-700/70 dark:bg-slate-900/80 dark:text-slate-400 dark:hover:border-blue-500 dark:hover:text-blue-400"
+          >
+            <Server size={14} />
+            <span className="hidden xl:inline text-[11px]">{t('端口面板')}</span>
+          </button>
+        )}
+
+        {onOpenAiControl && (
+          <button
+            type="button"
+            onClick={onOpenAiControl}
+            title={t('打开 AI 控制面板')}
+            className="flex h-8 w-8 items-center justify-center rounded-md border border-violet-200/80 bg-violet-50/80 text-violet-600 transition-colors hover:border-violet-400 hover:bg-violet-100 dark:border-violet-500/25 dark:bg-violet-500/10 dark:text-violet-300 dark:hover:border-violet-400 dark:hover:bg-violet-500/20"
+          >
+            <Bot size={15} />
+          </button>
+        )}
 
         <button
           onClick={onTerminalToggle}

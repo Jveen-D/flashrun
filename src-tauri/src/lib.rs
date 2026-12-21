@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1785,6 +1786,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             parse_project_info,
             detect_workspace_packages,
+            ai_get_capabilities,
+            ai_list_workspace,
+            ai_discover,
+            ai_start_command,
+            ai_stop_command,
+            ai_stop_all_commands,
+            ai_restart_command,
             load_app_config,
             save_app_config,
             run_command,
@@ -1795,6 +1803,7 @@ pub fn run() {
             kill_command,
             ports::terminate_port,
             ports::inspect_port,
+            ports::list_listening_ports,
             open_in_editor,
             export_text_file,
             read_text_file,
@@ -1815,6 +1824,295 @@ pub fn run() {
         });
 }
 
+#[tauri::command]
+fn ai_get_capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "name": "flashrun",
+        "version": env!("CARGO_PKG_VERSION"),
+        "transport": "tauri.invoke",
+        "safety": {
+            "commands_are_selected_by_project_id_and_command_id": true,
+            "arbitrary_shell_execution": false,
+            "port_termination_requires_explicit_confirmation_in_ui": true
+        },
+        "tools": [
+            { "name": "ai_list_workspace", "description": "列出已接入的项目、命令和启动组" },
+            { "name": "ai_discover", "description": "一次返回工作区和本机监听端口清单" },
+            { "name": "ai_start_command", "description": "按项目 ID 和命令 ID 启动已配置命令" },
+            { "name": "ai_stop_command", "description": "按 FlashRun 会话 PID 停止命令" },
+            { "name": "ai_stop_all_commands", "description": "停止 FlashRun 当前管理的全部命令会话" },
+            { "name": "ai_restart_command", "description": "按项目 ID 和命令 ID 重启已配置命令" },
+            { "name": "inspect_port", "description": "检查本机 TCP 或 UDP 端口监听进程" },
+            { "name": "list_listening_ports", "description": "列出本机所有监听端口及所属进程" }
+        ]
+    })
+}
+
+fn ai_config_value(config: &config::ConfigFile) -> Result<serde_json::Value, String> {
+    config
+        .load()?
+        .ok_or_else(|| "FlashRun 配置尚未初始化。".to_string())
+}
+
+fn ai_find_project_command(
+    config: &config::ConfigFile,
+    project_id: &str,
+    command_id: &str,
+) -> Result<(serde_json::Value, serde_json::Value), String> {
+    let value = ai_config_value(config)?;
+    let project = value
+        .get("projects")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|projects| {
+            projects.iter().find(|project| {
+                project.get("id").and_then(serde_json::Value::as_str) == Some(project_id)
+            })
+        })
+        .cloned()
+        .ok_or_else(|| format!("找不到项目 {project_id}。"))?;
+    let command = project
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|commands| {
+            commands.iter().find(|command| {
+                command.get("id").and_then(serde_json::Value::as_str) == Some(command_id)
+            })
+        })
+        .cloned()
+        .ok_or_else(|| format!("项目 {project_id} 中找不到命令 {command_id}。"))?;
+    Ok((project, command))
+}
+
+fn ai_safe_projects(
+    value: &serde_json::Value,
+    command_sessions: &[(u32, sessions::ManagedCommandSession)],
+) -> serde_json::Value {
+    let Some(projects) = value.get("projects").and_then(serde_json::Value::as_array) else {
+        return serde_json::json!([]);
+    };
+    let running_commands: HashMap<(&str, &str), u32> = command_sessions
+        .iter()
+        .map(|(pid, session)| {
+            (
+                (session.project_id.as_str(), session.command_id.as_str()),
+                *pid,
+            )
+        })
+        .collect();
+    serde_json::Value::Array(
+        projects
+            .iter()
+            .map(|project| {
+                let mut project = project.clone();
+                let project_id = project
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(commands) = project
+                    .get_mut("commands")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for command in commands {
+                        if let Some(command) = command.as_object_mut() {
+                            // AI discovery does not need environment values or env-file paths.
+                            command.remove("env");
+                            command.remove("envFile");
+                            let key = (
+                                project_id.as_str(),
+                                command
+                                    .get("id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default(),
+                            );
+                            if let Some(pid) = running_commands.get(&key).copied() {
+                                command.insert("status".into(), serde_json::json!("running"));
+                                command.insert("pid".into(), serde_json::json!(pid));
+                            } else {
+                                command.insert("status".into(), serde_json::json!("idle"));
+                                command.insert("pid".into(), serde_json::Value::Null);
+                            }
+                        }
+                    }
+                }
+                project
+            })
+            .collect(),
+    )
+}
+
+#[tauri::command]
+fn ai_list_workspace(
+    config: tauri::State<'_, config::ConfigFile>,
+    manager: tauri::State<'_, ProcessManager>,
+) -> Result<serde_json::Value, String> {
+    let value = ai_config_value(config.inner())?;
+    Ok(serde_json::json!({
+        "projects": ai_safe_projects(&value, &manager.command_sessions()),
+        "launchGroups": value.get("launchGroups").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "activeProjectId": value.get("activeProjectId").cloned(),
+    }))
+}
+
+#[tauri::command]
+async fn ai_discover(
+    config: tauri::State<'_, config::ConfigFile>,
+    manager: tauri::State<'_, ProcessManager>,
+) -> Result<serde_json::Value, String> {
+    let value = ai_config_value(config.inner())?;
+    let (listening_ports, port_scan_error) = match ports::list_listening_ports().await {
+        Ok(ports) => (
+            serde_json::to_value(ports).map_err(|error| error.to_string())?,
+            None,
+        ),
+        Err(error) => (serde_json::json!([]), Some(error)),
+    };
+    Ok(serde_json::json!({
+        "projects": ai_safe_projects(&value, &manager.command_sessions()),
+        "launchGroups": value.get("launchGroups").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "activeProjectId": value.get("activeProjectId").cloned(),
+        "listeningPorts": listening_ports,
+        "portScanError": port_scan_error,
+    }))
+}
+
+fn ai_env_vars(value: Option<&serde_json::Value>) -> Option<IndexMap<String, String>> {
+    let object = value?.as_object()?;
+    let mut vars = IndexMap::new();
+    for (key, value) in object {
+        if let Some(value) = value.as_str() {
+            vars.insert(key.clone(), value.to_string());
+        }
+    }
+    (!vars.is_empty()).then_some(vars)
+}
+
+async fn ai_spawn_command(
+    app: tauri::AppHandle,
+    manager: ProcessManager,
+    project: serde_json::Value,
+    command: serde_json::Value,
+) -> Result<u32, String> {
+    let project_id = project
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "项目缺少 id。".to_string())?
+        .to_string();
+    let project_name = project
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("FlashRun project")
+        .to_string();
+    let path = project
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "项目缺少 path。".to_string())?
+        .to_string();
+    let command_id = command
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "命令缺少 id。".to_string())?
+        .to_string();
+    let command_label = command
+        .get("label")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("command")
+        .to_string();
+    let cmd = command
+        .get("cmd")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "命令缺少 cmd。".to_string())?
+        .to_string();
+    let cwd = command
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let env_file = command
+        .get("envFile")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    tauri::async_runtime::spawn_blocking(move || {
+        let project_root = PathBuf::from(&path);
+        let effective_cwd = resolve_command_cwd(&project_root, cwd.as_deref())?;
+        let merged_env = resolve_command_env(
+            &project_root,
+            &effective_cwd,
+            env_file.as_deref(),
+            ai_env_vars(command.get("env")),
+        )?;
+        manager.spawn(
+            app,
+            effective_cwd.to_string_lossy().into_owned(),
+            Some(cmd),
+            None,
+            merged_env,
+            Output::Command {
+                project_id,
+                command_id,
+                project_name,
+                command_label,
+            },
+            24,
+            80,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn ai_start_command(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, ProcessManager>,
+    config: tauri::State<'_, config::ConfigFile>,
+    project_id: String,
+    command_id: String,
+) -> Result<u32, String> {
+    if let Some(pid) = manager.command_session_id(&project_id, &command_id) {
+        return Ok(pid);
+    }
+    let (project, command) = ai_find_project_command(config.inner(), &project_id, &command_id)?;
+    ai_spawn_command(app, manager.inner().clone(), project, command).await
+}
+
+#[tauri::command]
+async fn ai_stop_command(
+    manager: tauri::State<'_, ProcessManager>,
+    pid: u32,
+) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.stop(pid))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn ai_stop_all_commands(manager: tauri::State<'_, ProcessManager>) -> Result<(), String> {
+    let manager = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || manager.stop_all())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn ai_restart_command(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, ProcessManager>,
+    config: tauri::State<'_, config::ConfigFile>,
+    project_id: String,
+    command_id: String,
+    current_pid: Option<u32>,
+) -> Result<u32, String> {
+    let current_pid = current_pid.or_else(|| manager.command_session_id(&project_id, &command_id));
+    if let Some(pid) = current_pid {
+        let manager_for_stop = manager.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || manager_for_stop.stop(pid))
+            .await
+            .map_err(|error| error.to_string())??;
+    }
+    let (project, command) = ai_find_project_command(config.inner(), &project_id, &command_id)?;
+    ai_spawn_command(app, manager.inner().clone(), project, command).await
+}
 #[cfg(test)]
 mod tests {
     use super::*;

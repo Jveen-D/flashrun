@@ -11,7 +11,9 @@ import { TopBar } from './components/TopBar';
 import { ActionGrid } from './components/ActionGrid';
 import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette } from './components/CommandPalette';
+import { AiControlPanel } from './components/AiControlPanel';
 import { ToastContainer } from './components/ToastContainer';
+import { PortPanel } from './components/PortPanel';
 
 import { flushPersistence, retryPersistence, useStore } from './store';
 import { reconcileShellSessions } from './utils/shellSessions';
@@ -76,7 +78,9 @@ function App() {
   const setWindowState = useStore((state) => state.setWindowState);
   const { stopCommand, stopAllCommands } = useCommandRunner();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isPortPanelOpen, setIsPortPanelOpen] = useState(false);
   const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  const [isAiControlOpen, setIsAiControlOpen] = useState(false);
   const [isDraggingState, setIsDraggingState] = useState(false);
   const [mountedTerminalProjectIds, setMountedTerminalProjectIds] = useState<string[]>([]);
   const isDragging = useRef(false);
@@ -378,7 +382,11 @@ function App() {
       if (!command) return;
 
       if (event.payload.status === 'started') {
-        if (command.status !== 'running' || (command.pid && command.pid !== event.payload.pid)) return;
+        // AI bridge starts are initiated by a native Tauri command, so the
+        // frontend may still show the saved idle state when this event arrives.
+        // Accept a fresh idle/null command while protecting an already-bound
+        // command from a stale start event.
+        if (command.pid !== null && command.pid !== event.payload.pid) return;
         state.updateCommand(event.payload.projectId, event.payload.commandId, {
           status: 'running',
           pid: event.payload.pid,
@@ -457,6 +465,8 @@ function App() {
               <TopBar
                 isTerminalOpen={isTerminalOpen}
                 onTerminalToggle={toggleTerminalWithFit}
+                onOpenPortPanel={() => setIsPortPanelOpen(true)}
+                onOpenAiControl={() => setIsAiControlOpen(true)}
               />
 
               <div className="w-full flex-1 overflow-y-auto no-scrollbar bg-slate-50/40 dark:bg-[#0B1120]">
@@ -518,6 +528,10 @@ function App() {
         </div>
       </div>
 
+      <PortPanel
+        open={isPortPanelOpen}
+        onClose={() => setIsPortPanelOpen(false)}
+      />
       <SettingsModal
         open={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
@@ -527,6 +541,10 @@ function App() {
         onClose={() => setIsPaletteOpen(false)}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onToggleTerminal={toggleTerminalWithFit}
+      />
+      <AiControlPanel
+        open={isAiControlOpen}
+        onClose={() => setIsAiControlOpen(false)}
       />
       <ToastContainer />
     </div>
